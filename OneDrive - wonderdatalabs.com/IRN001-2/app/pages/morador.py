@@ -93,8 +93,13 @@ class MoradorPage:
         if not isinstance(coletas_df, pd.DataFrame):
             coletas_df = pd.DataFrame()
         
+        # FILTRO CIRÚRGICO: Contar apenas coletas deste morador_id específico
         total_coletas = len(coletas_df)
-        coletas_pendentes = len(coletas_df[coletas_df['status'].isin(['pendente', 'agendada'])]) if 'status' in coletas_df.columns else 0
+        
+        # Pendentes: status='pendente' (ainda não foi aceita por nenhum catador)
+        coletas_pendentes = len(coletas_df[coletas_df['status'] == 'pendente']) if 'status' in coletas_df.columns else 0
+        
+        # Concluídas: status='concluida' (catador já fez a coleta)
         coletas_concluidas = len(coletas_df[coletas_df['status'] == 'concluida']) if 'status' in coletas_df.columns else 0
         
         # Calcular peso total aproximado de resíduos
@@ -365,16 +370,33 @@ class MoradorPage:
         
         # Converter para lista de dicionários e ordenar alfabeticamente
         catadores = []
+        
+        # Adicionar opção especial "Disponível para Todos" no início
+        catadores.append({
+            'id': None,  # ID None indica que é para todos
+            'nome': '🌍 Disponível para Todos os Catadores',
+            'email': '',
+            'telefone': '',
+            'areas_atuacao': 'Todos os bairros',
+            'bairro': '',
+            'areas_list': [],
+            'foto_perfil': '',
+            'especial': True  # Flag para identificar que é opção especial
+        })
+        
         for _, catador in catadores_df.iterrows():
             catador_dict = catador.to_dict()
             catador_dict['areas_list'] = []
+            catador_dict['especial'] = False
             if pd.notna(catador_dict.get('areas_atuacao')):
                 areas = str(catador_dict['areas_atuacao']).split(',')
                 catador_dict['areas_list'] = [area.strip() for area in areas if area.strip()]
             catadores.append(catador_dict)
         
-        # Ordenar alfabeticamente por nome
-        catadores = sorted(catadores, key=lambda x: x['nome'])
+        # Ordenar alfabeticamente por nome (mas mantendo "Disponível para Todos" no topo)
+        catadores_especiais = [c for c in catadores if c.get('especial', False)]
+        catadores_normais = sorted([c for c in catadores if not c.get('especial', False)], key=lambda x: x['nome'])
+        catadores = catadores_especiais + catadores_normais
         
         # Filtros na parte superior
         col1, col2 = st.columns([2, 1])
@@ -629,12 +651,14 @@ class MoradorPage:
                                 else:
                                     # Processa a solicitação
                                     from app.utils.database import save_coleta, save_notificacao
-                                    import random
+                                    
+                                    # Verificar se é solicitação para todos ou para catador específico
+                                    catador_id_selecionado = catador.get('id') if not catador.get('especial', False) else None
                                     
                                     # Dados da solicitação
                                     coleta_data = {
                                         'morador_id': self.user_data.get('id'),
-                                        'catador_id': None,  # Não atribuído ainda
+                                        'catador_id': catador_id_selecionado,
                                         'data_coleta': data_coleta.strftime('%Y-%m-%d'),
                                         'horario_coleta': horario_coleta,
                                         'endereco_coleta': endereco_coleta,
@@ -651,18 +675,48 @@ class MoradorPage:
                                     
                                     if success:
                                         st.success(f"🎉 Solicitação enviada com sucesso!")
-                                        st.info("Você pode acompanhar o status da sua solicitação na seção 'Minhas Coletas'.")
                                         
-                                        # Criar notificação para o catador
-                                        nova_notificacao = {
-                                            "usuario_id": catador.get('id'),
-                                            "tipo_usuario": "catador",
-                                            "titulo": "Nova solicitação de coleta",
-                                            "mensagem": f"O morador {self.user_data['nome']} solicitou uma coleta para o dia {data_coleta.strftime('%d/%m/%Y')} ({horario_coleta}). Materiais: {', '.join(tipo_material)}. Quantidade estimada: {quantidade_estimada:.1f} kg",
-                                            "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                            "lida": False
-                                        }
-                                        save_notificacao(nova_notificacao)
+                                        # Criar notificações de acordo com o tipo de solicitação
+                                        if catador_id_selecionado is None:
+                                            # Solicitação para TODOS os catadores do bairro
+                                            st.info("📢 Sua solicitação foi disponibilizada para todos os catadores do seu bairro.")
+                                            st.info("🔔 Assim que um catador aceitar, você receberá uma notificação.")
+                                            
+                                            # Enviar notificação para todos os catadores que atendem o bairro do morador
+                                            users = load_users()
+                                            catadores_bairro = users[users['tipo'] == 'catador']
+                                            bairro_morador = self.user_data.get('bairro', '')
+                                            
+                                            for _, cat in catadores_bairro.iterrows():
+                                                # Verificar se o catador atende o bairro
+                                                areas_cat = str(cat.get('areas_atuacao', '')).split(',')
+                                                areas_cat = [a.strip().lower() for a in areas_cat if a.strip()]
+                                                
+                                                if bairro_morador.lower() in areas_cat or not areas_cat:
+                                                    nova_notificacao = {
+                                                        "usuario_id": cat['id'],
+                                                        "tipo_usuario": "catador",
+                                                        "titulo": "Nova solicitação de coleta disponível",
+                                                        "mensagem": f"Nova solicitação no bairro {bairro_morador} para o dia {data_coleta.strftime('%d/%m/%Y')} ({horario_coleta}). Materiais: {', '.join(tipo_material)}. Quantidade: {quantidade_estimada:.1f} kg",
+                                                        "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                        "lida": False
+                                                    }
+                                                    save_notificacao(nova_notificacao)
+                                        else:
+                                            # Solicitação para catador ESPECÍFICO
+                                            st.info(f"📬 Sua solicitação foi enviada para {catador.get('nome')}.")
+                                            st.info("🔔 Você será notificado quando o catador responder.")
+                                            
+                                            # Criar notificação para o catador específico
+                                            nova_notificacao = {
+                                                "usuario_id": catador_id_selecionado,
+                                                "tipo_usuario": "catador",
+                                                "titulo": "Nova solicitação de coleta",
+                                                "mensagem": f"{self.user_data['nome']} solicitou uma coleta para o dia {data_coleta.strftime('%d/%m/%Y')} ({horario_coleta}). Materiais: {', '.join(tipo_material)}. Quantidade estimada: {quantidade_estimada:.1f} kg",
+                                                "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                "lida": False
+                                            }
+                                            save_notificacao(nova_notificacao)
                                         
                                         st.balloons()
                                     else:
@@ -692,10 +746,10 @@ class MoradorPage:
             
             # Separar coletas por status
             coletas_pendentes = coletas_df[coletas_df['status'] == 'pendente']
-            coletas_concluidas = coletas_df[coletas_df['status'] == 'concluida']
+            coletas_aceitas = coletas_df[coletas_df['status'].isin(['agendada', 'concluida'])]
             
             # Criar tabs para organizar as coletas
-            tab1, tab2 = st.tabs([f"Pendentes ({len(coletas_pendentes)})", f"Aceitas ({len(coletas_concluidas)})"])
+            tab1, tab2 = st.tabs([f"⏳ Pendentes ({len(coletas_pendentes)})", f"✅ Aceitas ({len(coletas_aceitas)})"])
             
             with tab1:
                 st.markdown("### 🔄 Coletas Pendentes")
@@ -707,9 +761,9 @@ class MoradorPage:
             
             with tab2:
                 st.markdown("### ✅ Coletas Aceitas")
-                if not coletas_concluidas.empty:
-                    st.info("Estas coletas foram aceitas pelos catadores.")
-                    self.mostrar_lista_coletas(coletas_concluidas, users_df, "concluida")
+                if not coletas_aceitas.empty:
+                    st.info("💬 Estas coletas foram aceitas pelos catadores. Use o chat para se comunicar!")
+                    self.mostrar_lista_coletas(coletas_aceitas, users_df, "aceita")
                 else:
                     st.info("Você não possui coletas aceitas.")
                     
@@ -732,11 +786,24 @@ class MoradorPage:
         for idx in range(len(coletas)):
             coleta = coletas.iloc[idx]
             
-            # Obter dados do catador para coletas aceitas
-            catador_nome = "Aguardando confirmação"
-            if tipo == "concluida" and pd.notna(coleta.get('catador_id')):
+            # Obter dados do catador (solicitado ou que aceitou)
+            catador_nome = "🌍 Disponível para Todos os Catadores"  # Default para coletas sem catador
+            
+            # Se tem catador_id definido (coleta específica ou aceita)
+            if pd.notna(coleta.get('catador_id')):
                 catador_row = users[users['id'] == coleta['catador_id']]
-                catador_nome = catador_row['nome'].iloc[0] if not catador_row.empty else "Catador não encontrado"
+                if not catador_row.empty:
+                    catador_nome = catador_row['nome'].iloc[0]
+                    # Adicionar status se ainda está pendente
+                    if tipo == "pendente":
+                        catador_nome = f"👤 {catador_nome} (aguardando resposta)"
+                    else:
+                        catador_nome = f"✅ {catador_nome}"
+                else:
+                    catador_nome = "❓ Catador não encontrado"
+            elif tipo == "pendente":
+                # Coleta sem catador específico ainda pendente
+                catador_nome = "🌍 Disponível para Todos (aguardando)"
             
             # Acessar valores de forma segura
             coleta_id = coleta.get('id', 'N/A')
@@ -749,8 +816,18 @@ class MoradorPage:
             # Container para cada coleta
             with st.container():
                 # Card da coleta
-                status_emoji = "⏳" if tipo == "pendente" else "✅"
-                status_color = "#f39c12" if tipo == "pendente" else "#2ecc71"
+                if tipo == "pendente":
+                    status_emoji = "⏳"
+                    status_color = "#f39c12"
+                    status_text = "PENDENTE"
+                elif coleta.get('status') == 'agendada':
+                    status_emoji = "📅"
+                    status_color = "#3498db"
+                    status_text = "AGENDADA"
+                else:  # concluida
+                    status_emoji = "✅"
+                    status_color = "#2ecc71"
+                    status_text = "CONCLUÍDA"
                 
                 # Usar um container com bordas via CSS
                 st.markdown(f"""
@@ -763,7 +840,7 @@ class MoradorPage:
                 with col1:
                     st.markdown(f"**{status_emoji} Coleta #{coleta_id}**")
                 with col2:
-                    st.markdown(f'<span style="background: {status_color}; color: white; padding: 4px 8px; border-radius: 12px; font-size: 0.8rem; font-weight: bold;">{tipo.upper()}</span>', unsafe_allow_html=True)
+                    st.markdown(f'<span style="background: {status_color}; color: white; padding: 4px 8px; border-radius: 12px; font-size: 0.8rem; font-weight: bold;">{status_text}</span>', unsafe_allow_html=True)
                 
                 # Informações da coleta
                 st.write(f"**Catador:** {catador_nome}")
@@ -784,8 +861,8 @@ class MoradorPage:
                 # Fechar div
                 st.markdown("</div>", unsafe_allow_html=True)
                 
-                # Para coletas aceitas, mostrar chat
-                if tipo == "concluida":
+                # Para coletas aceitas (agendadas ou concluídas), mostrar chat (se tem catador definido)
+                if pd.notna(coleta.get('catador_id')) and tipo == "aceita":
                     with st.expander(f"💬 Conversa com {catador_nome}", expanded=False):
                         # Sistema de chat
                         st.markdown("### 💬 Mensagens sobre a coleta")

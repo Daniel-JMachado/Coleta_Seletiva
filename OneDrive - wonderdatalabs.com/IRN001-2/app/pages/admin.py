@@ -153,12 +153,16 @@ class AdminPage:
         with col2:
             total_coletas = len(coletas)
             
-            # Uso de value_counts() para contagem mais eficiente e tratamento de NaN
+            # FILTRO CIRÚRGICO: Separar corretamente as coletas por status do sistema
             if not coletas.empty and 'status' in coletas.columns:
-                status_counts = coletas['status'].value_counts()
-                agendadas = status_counts.get('agendada', 0)
-                em_andamento = status_counts.get('em_andamento', 0) + status_counts.get('pendente', 0)  # Considerar pendente também
-                concluidas = status_counts.get('realizada', 0) + status_counts.get('concluida', 0)  # Considerar os dois termos
+                # Agendadas: Coletas que catador ACEITOU mas ainda não concluiu
+                agendadas = len(coletas[coletas['status'] == 'agendada'])
+                
+                # Pendentes: Coletas que NENHUM catador aceitou ainda (aguardando)
+                em_andamento = len(coletas[coletas['status'] == 'pendente'])
+                
+                # Concluídas: Coletas finalizadas pelos catadores
+                concluidas = len(coletas[coletas['status'] == 'concluida'])
             else:
                 agendadas = 0
                 em_andamento = 0
@@ -182,7 +186,7 @@ class AdminPage:
                     </div>
                     <div style="background: rgba(255,255,255,0.1); padding: 15px; border-radius: 10px; backdrop-filter: blur(10px);">
                         <div style="font-size: 2rem; font-weight: bold; margin-bottom: 5px;">{em_andamento}</div>
-                        <div style="opacity: 0.9; font-size: 0.9rem;">Em Andamento</div>
+                        <div style="opacity: 0.9; font-size: 0.9rem;">Pendentes</div>
                     </div>
                     <div style="background: rgba(255,255,255,0.1); padding: 15px; border-radius: 10px; backdrop-filter: blur(10px);">
                         <div style="font-size: 2rem; font-weight: bold; margin-bottom: 5px;">{concluidas}</div>
@@ -313,6 +317,51 @@ class AdminPage:
             except Exception as e:
                 st.error(f"Erro ao criar gráfico de usuários: {e}")
                 st.info("Não foi possível gerar o gráfico de usuários por tipo.")
+        
+        # Seção de Notificações de Coletas Aceitas
+        st.markdown("---")
+        st.subheader("🔔 Atividade Recente do Sistema")
+        
+        from app.utils.database import get_notificacoes_by_usuario
+        
+        # Buscar notificações do admin
+        notificacoes = get_notificacoes_by_usuario(self.user_data['id'], 'admin')
+        
+        if not notificacoes.empty:
+            # Ordenar por data (mais recentes primeiro)
+            notificacoes = notificacoes.sort_values(by='data', ascending=False)
+            
+            # Separar em abas: Não Lidas e Todas
+            tab1, tab2 = st.tabs([f"🔴 Não Lidas ({len(notificacoes[notificacoes['lida'] == False])})", 
+                                   f"📋 Todas ({len(notificacoes)})"])
+            
+            with tab1:
+                notif_nao_lidas = notificacoes[notificacoes['lida'] == False]
+                if not notif_nao_lidas.empty:
+                    for _, notif in notif_nao_lidas.head(10).iterrows():
+                        with st.expander(f"🔴 {notif.get('titulo', 'Notificação')} - {notif.get('data', '')}"):
+                            st.markdown(f"**Mensagem:** {notif.get('mensagem', '')}")
+                            if st.button(f"Marcar como lida", key=f"mark_read_{notif.get('id')}"):
+                                from app.utils.database import marcar_notificacao_como_lida
+                                marcar_notificacao_como_lida(notif.get('id'))
+                                st.success("Notificação marcada como lida!")
+                                st.rerun()
+                else:
+                    st.info("✅ Nenhuma notificação nova no momento.")
+            
+            with tab2:
+                for _, notif in notificacoes.head(20).iterrows():
+                    icon = "✅" if notif.get('lida') else "🔴"
+                    with st.expander(f"{icon} {notif.get('titulo', 'Notificação')} - {notif.get('data', '')}"):
+                        st.markdown(f"**Mensagem:** {notif.get('mensagem', '')}")
+                        if not notif.get('lida', False):
+                            if st.button(f"Marcar como lida", key=f"mark_read_all_{notif.get('id')}"):
+                                from app.utils.database import marcar_notificacao_como_lida
+                                marcar_notificacao_como_lida(notif.get('id'))
+                                st.success("Notificação marcada como lida!")
+                                st.rerun()
+        else:
+            st.info("Nenhuma notificação no sistema ainda.")
     
     def show_user_registration(self):
         """Exibe o formulário para cadastro de novos usuários"""
@@ -649,22 +698,18 @@ class AdminPage:
                 """, unsafe_allow_html=True)
             
             with col4:
-                # Peso total coletado - usar tanto peso_kg quanto quantidade_estimada
+                # Peso total coletado - APENAS DE COLETAS CONCLUÍDAS
                 peso_total = 0.0
-                if not coletas.empty:
-                    # Primeiro, tentar usar peso_kg
-                    if 'peso_kg' in coletas.columns:
-                        peso_kg_sum = coletas['peso_kg'].fillna(0).sum()
-                        if peso_kg_sum is not None:
-                            peso_total += float(peso_kg_sum)
+                if not coletas.empty and 'status' in coletas.columns:
+                    # Filtrar apenas coletas concluídas
+                    coletas_concluidas_df = coletas[coletas['status'] == 'concluida']
                     
-                    # Se não tiver peso_kg ou for zero, usar quantidade_estimada
-                    if peso_total == 0 and 'quantidade_estimada' in coletas.columns:
-                        # Converter quantidade_estimada para float, tratando strings
-                        for valor in coletas['quantidade_estimada']:
+                    if not coletas_concluidas_df.empty and 'peso_kg' in coletas_concluidas_df.columns:
+                        # Somar peso_kg das coletas concluídas
+                        for peso_str in coletas_concluidas_df['peso_kg']:
                             try:
-                                if valor and str(valor).replace('.', '').replace(',', '').isdigit():
-                                    peso_total += float(str(valor).replace(',', '.'))
+                                peso_num = float(peso_str) if peso_str and str(peso_str).strip() not in ['', 'nan', 'NaN'] else 0.0
+                                peso_total += peso_num
                             except (ValueError, TypeError):
                                 continue
                 

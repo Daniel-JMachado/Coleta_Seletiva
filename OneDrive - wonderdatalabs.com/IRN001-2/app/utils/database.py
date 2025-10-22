@@ -391,26 +391,47 @@ def get_coletas_by_catador(catador_id):
     coletas_df = load_coletas()
     return coletas_df[coletas_df['catador_id'] == catador_id]
 
-def get_coletas_disponiveis(bairros=None):
+def get_coletas_disponiveis(bairros=None, catador_id=None):
     """
-    Retorna as coletas disponíveis (sem catador atribuído).
+    Retorna as coletas disponíveis para um catador.
+    Inclui:
+    1. Coletas "Disponível para Todos" (catador_id = None) - TODOS os catadores veem, sem filtro de bairro
+    2. Coletas específicas atribuídas ao catador (se catador_id for fornecido)
     
     Args:
         bairros (list, optional): Lista de bairros para filtrar as coletas. Default é None.
+        catador_id (int, optional): ID do catador para buscar coletas específicas. Default é None.
         
     Returns:
         DataFrame: DataFrame com as coletas disponíveis
     """
     coletas_df = load_coletas()
-    disponivel = coletas_df[coletas_df['catador_id'].isna() | coletas_df['catador_id'].isnull()]
     
-    # Se bairros não for None e não estiver vazio, filtrar por bairros
-    if bairros and len(bairros) > 0:
-        # Filtrar coletas que estão nos bairros especificados
-        return disponivel[disponivel['bairro'].isin(bairros)]
+    # Filtrar apenas coletas pendentes (não concluídas ou recusadas)
+    coletas_pendentes = coletas_df[coletas_df['status'] == 'pendente']
     
-    # Caso contrário, retornar todas as coletas disponíveis
-    return disponivel
+    # 1. Coletas sem catador atribuído (disponíveis para TODOS os catadores)
+    # IMPORTANTE: Não filtrar por bairro aqui! Todos catadores devem ver.
+    coletas_sem_catador = coletas_pendentes[coletas_pendentes['catador_id'].isna() | coletas_pendentes['catador_id'].isnull()]
+    
+    # 2. Coletas específicas para este catador (filtra por catador_id E por bairro)
+    if catador_id is not None:
+        coletas_especificas = coletas_pendentes[coletas_pendentes['catador_id'] == catador_id]
+        
+        # Se bairros foram especificados, filtrar coletas específicas por bairros
+        if bairros and len(bairros) > 0:
+            coletas_especificas = coletas_especificas[coletas_especificas['bairro'].isin(bairros)]
+        
+        # Combinar coletas sem catador (todos veem) + coletas específicas (filtradas por bairro)
+        coletas_disponiveis = pd.concat([coletas_sem_catador, coletas_especificas], ignore_index=True)
+        
+        # Remover duplicatas (caso existam)
+        coletas_disponiveis = coletas_disponiveis.drop_duplicates(subset=['id'])
+    else:
+        # Se não foi fornecido catador_id, retornar apenas coletas sem catador
+        coletas_disponiveis = coletas_sem_catador
+    
+    return coletas_disponiveis
 
 # Funções de manipulação de notificações
 

@@ -6,13 +6,13 @@ visualizar solicitações de coleta, aceitar/recusar solicitações, registrar c
 e acessar conteúdo educativo.
 """
 
-import streamlit as st
-import pandas as pd
+import streamlit as st #type: ignore
+import pandas as pd #type: ignore
 import os
 from datetime import datetime, timedelta
 import json
 import random
-from PIL import Image
+from PIL import Image #type: ignore
 import base64
 import io
 
@@ -109,12 +109,21 @@ class CatadorPage:
         # Converter DataFrame para lista de dicionários
         coletas = coletas_df.to_dict('records') if not coletas_df.empty else []
         
-        total_coletas = len(coletas)
-        coletas_pendentes = len([c for c in coletas if c['status'] in ['pendente', 'agendada']])
-        coletas_concluidas = len([c for c in coletas if c['status'] == 'concluida'])
+        # FILTRO CIRÚRGICO: Contar apenas coletas onde este catador é o responsável
+        # Total: onde catador_id == id do catador logado E status = concluida
+        coletas_concluidas = len([c for c in coletas if c['status'] == 'concluida' and c.get('catador_id') == catador_id])
         
-        # Calcular peso total de resíduos coletados
-        peso_total = sum([float(c.get('peso_kg', 0)) for c in coletas if c['status'] == 'concluida'])
+        # Pendentes: coletas disponíveis para este catador (status='pendente' E (catador_id=None OU catador_id=catador_id))
+        # Essas são as que aparecem na aba "Solicitações Disponíveis"
+        bairros = self.user_data.get('areas_atuacao', '').split(',')
+        bairros = [b.strip() for b in bairros if b.strip()]
+        coletas_disponiveis_df = get_coletas_disponiveis(bairros, catador_id=catador_id)
+        coletas_pendentes = len(coletas_disponiveis_df) if not coletas_disponiveis_df.empty else 0
+        
+        total_coletas = coletas_concluidas  # Total é apenas as concluídas por este catador
+        
+        # Calcular peso total de resíduos coletados (apenas deste catador)
+        peso_total = sum([float(c.get('peso_kg', 0)) for c in coletas if c['status'] == 'concluida' and c.get('catador_id') == catador_id])
         
         with col1:
             st.markdown(f"""
@@ -155,7 +164,8 @@ class CatadorPage:
         areas_atuacao = self.user_data.get('areas_atuacao', '')
         bairros = [area.strip() for area in areas_atuacao.split(',')] if areas_atuacao else []
         
-        coletas_disponiveis_df = get_coletas_disponiveis(bairros)
+        # Passa o ID do catador para buscar coletas disponíveis para ele
+        coletas_disponiveis_df = get_coletas_disponiveis(bairros, catador_id=self.user_data.get('id'))
         
         # Verificar se o DataFrame está vazio usando .empty e converter para lista de dicionários se não estiver
         if not coletas_disponiveis_df.empty:
@@ -201,14 +211,24 @@ class CatadorPage:
                 col1, col2 = st.columns(2)
                 with col1:
                     if st.button(f"Aceitar solicitação #{coleta['id']}", key=f"accept_{coleta['id']}"):
+                        # Garantir que peso_kg está preenchido com quantidade_estimada
+                        quantidade = coleta.get('quantidade_estimada', coleta.get('peso_kg', 0))
+                        try:
+                            peso_kg = float(str(quantidade).replace('kg', '').strip())
+                        except (ValueError, AttributeError):
+                            peso_kg = 0.0
+                        
                         # Preparar os dados para atualização
-                        update_data = {'status': 'agendada', 'catador_id': self.user_data['id']}
+                        update_data = {
+                            'status': 'agendada', 
+                            'catador_id': self.user_data['id'],
+                            'peso_kg': peso_kg  # Garantir que peso está preenchido
+                        }
                         # Atualizar status da coleta
                         update_coleta(coleta['id'], update_data)
                         
-                        # Criar notificação para o morador
+                        # Criar notificação para o morador (sem especificar ID - será auto-incrementado)
                         nova_notificacao = {
-                            "id": str(random.randint(10000, 99999)),
                             "usuario_id": coleta['morador_id'],
                             "tipo_usuario": "morador",
                             "titulo": "Solicitação de coleta aceita!",
@@ -217,6 +237,23 @@ class CatadorPage:
                             "lida": False
                         }
                         save_notificacao(nova_notificacao)
+                        
+                        # ENVIAR NOTIFICAÇÃO PARA ADMINISTRADORES
+                        users = load_users()
+                        admins = users[users['tipo'] == 'admin']
+                        morador_row = users[users['id'] == coleta['morador_id']]
+                        morador_nome_simples = morador_row['nome'].iloc[0] if not morador_row.empty else "Morador"
+                        
+                        for _, admin in admins.iterrows():
+                            notificacao_admin = {
+                                "usuario_id": admin['id'],
+                                "tipo_usuario": "admin",
+                                "titulo": "Nova coleta agendada",
+                                "mensagem": f"Coleta #{coleta['id']} agendada! Catador: {self.user_data['nome']} | Morador: {morador_nome_simples} | Data: {coleta['data_coleta']} | Materiais: {coleta.get('tipos_materiais', 'N/A')}",
+                                "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "lida": False
+                            }
+                            save_notificacao(notificacao_admin)
                         
                         st.success("Solicitação aceita com sucesso!")
                         st.rerun()
@@ -228,9 +265,8 @@ class CatadorPage:
                         # Atualizar status da coleta
                         update_coleta(coleta['id'], update_data)
                         
-                        # Criar notificação para o morador
+                        # Criar notificação para o morador (sem especificar ID - será auto-incrementado)
                         nova_notificacao = {
-                            "id": str(random.randint(10000, 99999)),
                             "usuario_id": coleta['morador_id'],
                             "tipo_usuario": "morador",
                             "titulo": "Solicitação de coleta recusada",
@@ -302,7 +338,7 @@ class CatadorPage:
                     notificacoes = get_notificacoes_by_usuario(self.user_data['id'])
                 except Exception as e2:
                     # Se falhar, retornar um DataFrame vazio
-                    import pandas as pd
+                    import pandas as pd #type: ignore
                     notificacoes = pd.DataFrame()
             
             if notificacoes is None or notificacoes.empty:
@@ -433,7 +469,7 @@ class CatadorPage:
             bairros_filtrados = []
         
         # Obtém as coletas disponíveis nos bairros de atuação do catador
-        coletas_disponiveis_df = get_coletas_disponiveis(bairros_filtrados)
+        coletas_disponiveis_df = get_coletas_disponiveis(bairros_filtrados, catador_id=self.user_data.get('id'))
         
         # Verificar se o DataFrame está vazio
         if coletas_disponiveis_df.empty:
@@ -476,14 +512,24 @@ class CatadorPage:
             col1, col2 = st.columns(2)
             with col1:
                 if st.button(f"Aceitar solicitação #{coleta['id']}", key=f"accept_disp_{coleta['id']}"):
+                    # Garantir que peso_kg está preenchido com quantidade_estimada
+                    quantidade = coleta.get('quantidade_estimada', coleta.get('peso_kg', 0))
+                    try:
+                        peso_kg = float(str(quantidade).replace('kg', '').strip())
+                    except (ValueError, AttributeError):
+                        peso_kg = 0.0
+                    
                     # Preparar os dados para atualização
-                    update_data = {'status': 'agendada', 'catador_id': self.user_data['id']}
+                    update_data = {
+                        'status': 'agendada', 
+                        'catador_id': self.user_data['id'],
+                        'peso_kg': peso_kg  # Garantir que peso está preenchido
+                    }
                     # Atualizar status da coleta
                     update_coleta(coleta['id'], update_data)
                     
-                    # Criar notificação para o morador
+                    # Criar notificação para o morador (sem especificar ID - será auto-incrementado)
                     nova_notificacao = {
-                        "id": str(random.randint(10000, 99999)),
                         "usuario_id": coleta['morador_id'],
                         "tipo_usuario": "morador",
                         "titulo": "Solicitação de coleta aceita!",
@@ -492,6 +538,22 @@ class CatadorPage:
                         "lida": False
                     }
                     save_notificacao(nova_notificacao)
+                    
+                    # ENVIAR NOTIFICAÇÃO PARA ADMINISTRADORES
+                    admins = users[users['tipo'] == 'admin']
+                    morador_row = users[users['id'] == coleta['morador_id']]
+                    morador_nome_simples = morador_row['nome'].iloc[0] if not morador_row.empty else "Morador"
+                    
+                    for _, admin in admins.iterrows():
+                        notificacao_admin = {
+                            "usuario_id": admin['id'],
+                            "tipo_usuario": "admin",
+                            "titulo": "Nova coleta agendada",
+                            "mensagem": f"Coleta #{coleta['id']} agendada! Catador: {self.user_data['nome']} | Morador: {morador_nome_simples} | Data: {coleta['data_coleta']} | Materiais: {coleta.get('tipos_materiais', 'N/A')}",
+                            "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "lida": False
+                        }
+                        save_notificacao(notificacao_admin)
                     
                     st.success("Solicitação aceita com sucesso!")
                     st.rerun()
@@ -503,9 +565,8 @@ class CatadorPage:
                     # Atualizar status da coleta
                     update_coleta(coleta['id'], update_data)
                     
-                    # Criar notificação para o morador
+                    # Criar notificação para o morador (sem especificar ID - será auto-incrementado)
                     nova_notificacao = {
-                        "id": str(random.randint(10000, 99999)),
                         "usuario_id": coleta['morador_id'],
                         "tipo_usuario": "morador",
                         "titulo": "Solicitação de coleta recusada",
@@ -660,9 +721,9 @@ class CatadorPage:
             return
         
         for coleta in coletas:
-            # Obter dados do morador
+            # Obter dados do morador que solicitou a coleta
             morador_row = users[users['id'] == coleta['morador_id']]
-            morador_nome = morador_row['nome'].iloc[0] if not morador_row.empty else "Morador não encontrado"
+            morador_nome = f"👤 {morador_row['nome'].iloc[0]}" if not morador_row.empty else "❓ Morador não encontrado"
             morador_endereco = morador_row['endereco'].iloc[0] if 'endereco' in morador_row.columns and not morador_row.empty else "Endereço não especificado"
             morador_bairro = morador_row['bairro'].iloc[0] if 'bairro' in morador_row.columns and not morador_row.empty else "Bairro não especificado"
             
@@ -694,18 +755,26 @@ class CatadorPage:
                 col1, col2 = st.columns(2)
                 with col1:
                     if st.button(f"Aceitar coleta #{coleta['id']}", key=f"accept_{coleta['id']}", type="primary"):
+                        # Garantir que peso_kg está preenchido com quantidade_estimada
+                        quantidade = coleta.get('quantidade_estimada', coleta.get('peso_kg', 0))
+                        try:
+                            peso_kg = float(str(quantidade).replace('kg', '').strip())
+                        except (ValueError, AttributeError):
+                            peso_kg = 0.0
+                        
                         # Atualizar status da coleta para concluída (aceita)
                         update_data = {
                             'status': 'concluida',
-                            'data_conclusao': datetime.now().strftime("%Y-%m-%d")
+                            'catador_id': self.user_data['id'],
+                            'data_conclusao': datetime.now().strftime("%Y-%m-%d"),
+                            'peso_kg': peso_kg  # Garantir que peso está preenchido para contabilização
                         }
                         
                         # Atualizar status da coleta
                         update_coleta(coleta['id'], update_data)
                         
-                        # Criar notificação para o morador
+                        # Criar notificação para o morador (sem especificar ID - será auto-incrementado)
                         nova_notificacao = {
-                            "id": str(random.randint(10000, 99999)),
                             "usuario_id": coleta['morador_id'],
                             "tipo_usuario": "morador",
                             "titulo": "Coleta aceita!",
@@ -714,6 +783,21 @@ class CatadorPage:
                             "lida": False
                         }
                         save_notificacao(nova_notificacao)
+                        
+                        # ENVIAR NOTIFICAÇÃO PARA TODOS OS ADMINISTRADORES
+                        # Obter todos os administradores do sistema
+                        admins = users[users['tipo'] == 'admin']
+                        
+                        for _, admin in admins.iterrows():
+                            notificacao_admin = {
+                                "usuario_id": admin['id'],
+                                "tipo_usuario": "admin",
+                                "titulo": "Nova coleta aceita no sistema",
+                                "mensagem": f"O catador {self.user_data['nome']} aceitou a coleta #{coleta['id']} do morador {morador_nome.replace('👤 ', '')}. Bairro: {morador_bairro}. Materiais: {coleta.get('tipos_materiais', coleta.get('materiais', 'Não especificado'))}. Quantidade: {coleta.get('quantidade_estimada', coleta.get('peso_kg', 'N/A'))} kg.",
+                                "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "lida": False
+                            }
+                            save_notificacao(notificacao_admin)
                         
                         st.success("Coleta aceita com sucesso!")
                         st.rerun()
